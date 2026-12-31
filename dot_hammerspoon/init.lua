@@ -62,16 +62,7 @@ local function stack(heights, bottom)
     local s, f = win:screen():frame(), win:frame()
     local x, w, units = (f.x - s.x) / s.w, f.w / s.w, {}
     for i, h in ipairs(heights) do units[i] = {x, bottom and 1 - h or 0, w, h} end
-    local u = nextUnit(units, f, s)
-    win:moveToUnit(u)
-    -- TEMP debug for the stacking overlap: remove once fixed
-    hs.timer.doAfter(1, function()
-      local fh = io.open("/private/tmp/claude-502/s/340233477270/scratchpad/stack-log.txt", "a")
-      fh:write(string.format("%s %s | %s | want %.0f,%.0f %.0fx%.0f | got %s | screen %s\n",
-        os.date("%H:%M:%S"), win:application():name(), bottom and "H" or "L",
-        s.x + s.w * u[1], s.y + s.h * u[2], s.w * u[3], s.h * u[4], win:frame(), s))
-      fh:close()
-    end)
+    win:moveToUnit(nextUnit(units, f, s))
   end)
 end
 hs.hotkey.bind(hyper, "L", stack({0.5, 0.67, 0.33}))
@@ -82,39 +73,65 @@ hs.hotkey.bind(hyper, "O", withWin(function(win) win:moveToScreen(win:screen():n
 hs.hotkey.bind(hyper, "K", function() hs.caffeinate.lockScreen() end)
 hs.hotkey.bind(hyper, "R", function() hs.reload() end)
 
--- Active window border
-local bw = 4
+-- Active window border, drawn inside the window so screen edges never clip it
+local borderColor = "#8B5CF6"
+local bw, flashBw = 2, 3 -- resting width; width for 0.2s after focus changes
+local defaultRadius = 17
+local radii = {} -- per-app window corner radius where the default looks off, e.g. ["Finder"] = 26
+local radius = defaultRadius
 local border = hs.canvas.new({x = 0, y = 0, w = 0, h = 0})
 border:level(hs.canvas.windowLevels.overlay)
 border:behavior({"canJoinAllSpaces", "stationary"})
-border[1] = {
-  type = "rectangle", action = "stroke", strokeWidth = bw, padding = bw / 2,
-  strokeColor = {red = 0.2, green = 0.55, blue = 1, alpha = 0.9},
-  roundedRectRadii = {xRadius = 12, yRadius = 12}, -- tune to match macOS window corners
-}
+
+local function styleBorder(width, alpha)
+  local r = radius - width / 2 -- the stroke is centred on its path
+  border[1] = {
+    type = "rectangle", action = "stroke", strokeWidth = width, padding = width / 2,
+    strokeColor = {hex = borderColor, alpha = alpha},
+    roundedRectRadii = {xRadius = r, yRadius = r},
+  }
+end
+local flashTimer = hs.timer.delayed.new(0.2, function() styleBorder(bw, 0.7) end)
+
+local winFilter = hs.window.filter.new():setCurrentSpace(true)
 
 local function updateBorder()
   local win = hs.window.focusedWindow()
   if not (win and win:isStandard() and not win:isFullScreen()) then return border:hide() end
-  local f = win:frame()
-  border:frame({x = f.x - bw, y = f.y - bw, w = f.w + 2 * bw, h = f.h + 2 * bw}):show()
+  -- A lone window on a single screen needs no marker
+  if #hs.screen.allScreens() == 1 and #winFilter:getWindows() <= 1 then return border:hide() end
+  border:frame(win:frame()):show()
+end
+
+-- Move events lag behind the window, so hide while it moves and redraw once it settles
+local settleTimer = hs.timer.delayed.new(0.1, updateBorder)
+local function onMove()
+  border:hide()
+  settleTimer:start()
 end
 
 -- Watch the focused window directly: the filter's windowMoved is debounced by 0.5s
-local moveWatcher
+local moveWatcher, lastId
 local function watchFocused()
   if moveWatcher then moveWatcher:stop() end
   local win = hs.window.focusedWindow()
-  moveWatcher = win and win:newWatcher(updateBorder):start({
+  moveWatcher = win and win:newWatcher(onMove):start({
     hs.uielement.watcher.windowMoved, hs.uielement.watcher.windowResized,
   })
+  local id = win and win:id()
+  if id and id ~= lastId then
+    radius = radii[win:application():name()] or defaultRadius
+    styleBorder(flashBw, 1)
+    flashTimer:start()
+  end
+  lastId = id
   updateBorder()
 end
 
-hs.window.filter.default:subscribe({
+-- Allowed/Rejected cover windows opening, closing, minimizing, hiding and changing Space
+winFilter:subscribe({
   hs.window.filter.windowFocused, hs.window.filter.windowUnfocused,
-  hs.window.filter.windowDestroyed, hs.window.filter.windowMinimized,
-  hs.window.filter.windowHidden,
+  hs.window.filter.windowAllowed, hs.window.filter.windowRejected,
 }, watchFocused)
 watchFocused()
 
